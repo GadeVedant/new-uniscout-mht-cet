@@ -179,9 +179,23 @@ class PharmacyDataLoader:
         if "location" in df.columns:
             df["district"] = df["location"].fillna("").apply(resolve_district)
 
-        # Cutoff to numeric; drop bad rows
+        # Cutoff to numeric. For rows where Percentile is blank but Rank exists,
+        # mark them with a flag but do NOT fabricate a percentile — rank-to-percentile
+        # conversion is exam-specific and unreliable for pharmacy.
+        # We keep actual percentile rows only; rank-only rows are dropped.
         if "cutoff_percentile" in df.columns:
             df["cutoff_percentile"] = pd.to_numeric(df["cutoff_percentile"], errors="coerce")
+
+        if "rank" in df.columns:
+            rank_only = df["cutoff_percentile"].isna() if "cutoff_percentile" in df.columns else pd.Series([True] * len(df))
+            if rank_only.any():
+                logger.info(
+                    "PharmacyDataLoader: dropping %d rank-only rows (no percentile available)",
+                    rank_only.sum(),
+                )
+                df = df[~rank_only] if "cutoff_percentile" in df.columns else pd.DataFrame(columns=df.columns)
+
+        if "cutoff_percentile" in df.columns:
             bad = (
                 df["cutoff_percentile"].isna() |
                 (df["cutoff_percentile"] < 0)  |
@@ -236,12 +250,15 @@ class PharmacyDataLoader:
                 sm["college_code"] = sm["college_code"].apply(normalise_college_code)
             if "branch_name" in sm.columns:
                 sm["branch_name_prefix"] = (
-                    sm["branch_name"]
+                    sm["branch_name"].fillna("").astype(str)
                     .str.strip().str.lower()
                     .str.replace(r"\s+", " ", regex=True)
                     .str[:40]
                 )
-            sm["year"] = year
+            sm["year"] = year  # integer year from filename (e.g. 2025)
+            # Seat matrix 'year' column may be "2025-26" — normalise to int
+            if "year" in sm.columns and sm["year"].dtype == object:
+                sm["year"] = sm["year"].str[:4].astype(int, errors="ignore")
             if "intake" in sm.columns:
                 sm["intake"] = pd.to_numeric(sm["intake"], errors="coerce")
 
@@ -253,13 +270,35 @@ class PharmacyDataLoader:
         return pd.concat(frames, ignore_index=True)
 
     def _join_seat_matrix(self, df: pd.DataFrame, seat_df: pd.DataFrame) -> pd.DataFrame:
-        """Join seat matrix on (college_code, branch_name_prefix, year)."""
+        """Join seat matrix on (college_code, branch_name_prefix, year).
+
+        The seat matrix uses generic 'Pharmacy' as branch_name while cutoff
+        files use 'B Pharmacy' / 'D Pharmacy'. We normalise both sides to
+        strip the leading 'b ' / 'd ' so 'b pharmacy' → 'pharmacy' and the
+        join key matches.
+        """
         if "intake" not in seat_df.columns:
             df["total_seats"] = np.nan
             return df
 
-        key = ["college_code", "branch_name_prefix", "year"]
-        # Aggregate intake per key (some files have multiple rows per college+branch)
+        def _pharmacy_key(s: str) -> str:
+            """Strip leading 'b ' / 'd ' so both sides resolve to 'pharmacy'."""
+            s = s.strip().lower()
+            if s.startswith(("b ", "d ")):
+                s = s[2:].strip()
+            return s[:40]
+
+        # Normalise both sides
+        df["_seat_key"]      = df["branch_name_norm"].apply(_pharmacy_key)
+        seat_df["_seat_key"] = (
+            seat_df["branch_name_prefix"].fillna("").apply(_pharmacy_key)
+            if "branch_name_prefix" in seat_df.columns
+            else seat_df["branch_name"].fillna("").astype(str).str.strip().str.lower().str[:40].apply(_pharmacy_key)
+        )
+
+        key = ["college_code", "_seat_key", "year"]
+
+        # Aggregate intake per key
         agg = (
             seat_df.dropna(subset=["intake"])
             .groupby(key, as_index=False)["intake"]
@@ -268,6 +307,8 @@ class PharmacyDataLoader:
         )
 
         df = df.merge(agg, on=key, how="left")
+        df = df.drop(columns=["_seat_key"])
+
         matched = df["total_seats"].notna().sum()
         logger.info(
             "PharmacyDataLoader: seat matrix join — %d / %d rows matched",
