@@ -125,3 +125,63 @@ function getTopCombinations(topN: number): MLPredictionRequest[] {
 }
 
 export const mlPredictionCache = { get, set, warmCache, cacheKey };
+
+// ---------------------------------------------------------------------------
+// Pharmacy cache warming
+// ---------------------------------------------------------------------------
+
+/**
+ * Pre-fetch pharmacy ML predictions for the top N pharmacy college combinations.
+ * Uses pharmacyDataService — non-blocking, logs warning if ML unavailable.
+ */
+export async function warmPharmacyCache(topN: number = ML_CACHE_WARM_TOP_N): Promise<void> {
+  try {
+    const modelVersion = await mlServiceClient.getModelVersion();
+    if (!modelVersion) {
+      logger.warn('Pharmacy cache warming skipped: ML service unavailable at startup');
+      return;
+    }
+
+    const { pharmacyDataService } = await import('./pharmacyDataService.js');
+    if (!pharmacyDataService.isLoaded()) {
+      logger.info('Pharmacy cache warming: pharmacy data not yet loaded, skipping');
+      return;
+    }
+
+    const colleges = pharmacyDataService.getAllColleges();
+    const seen = new Set<string>();
+    const combinations: MLPredictionRequest[] = [];
+    const sorted = [...colleges].sort((a, b) => b.cutoffPercentile - a.cutoffPercentile);
+
+    for (const c of sorted) {
+      if (combinations.length >= topN) break;
+      const capRound = c.capRound as 'I' | 'II' | 'III';
+      if (!['I', 'II', 'III'].includes(capRound)) continue;
+      const key = `${c.collegeCode}|${c.branchName}|${c.category}|${capRound}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      combinations.push({
+        college_code:       c.collegeCode,
+        branch_name:        c.branchName,
+        category:           c.category,
+        cap_round:          capRound,
+        student_percentile: c.cutoffPercentile,
+        exam_type:          'pharma',
+        district:           c.district,
+      });
+    }
+
+    if (combinations.length === 0) {
+      logger.info('Pharmacy cache warming: no combinations, skipping');
+      return;
+    }
+
+    const results = await mlServiceClient.predictBatch(combinations);
+    results.forEach((result, i) => {
+      set(combinations[i], modelVersion, result);
+    });
+    logger.info(`Pharmacy cache warming: pre-fetched ${results.length} predictions`);
+  } catch (err) {
+    logger.warn('Pharmacy cache warming skipped: ML service unavailable', { err });
+  }
+}

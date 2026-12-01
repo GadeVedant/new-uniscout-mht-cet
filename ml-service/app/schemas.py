@@ -43,6 +43,9 @@ class HealthResponse(BaseModel):
     training_date: Optional[str] = None
     validation_mae: Optional[float] = None
     ready_for_predictions: bool
+    # Pharmacy model (optional — absent when not yet trained)
+    pharmacy_model_loaded: bool = False
+    pharmacy_model_version: Optional[str] = None
 
 
 class MetricsResponse(BaseModel):

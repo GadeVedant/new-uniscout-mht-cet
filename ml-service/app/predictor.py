@@ -528,3 +528,10 @@ class Predictor:
 
 # Module-level singleton
 predictor = Predictor()
+
+
+# ---------------------------------------------------------------------------
+# Pharmacy predictor — separate model artifacts loaded from models/pharmacy/
+# Falls back gracefully when not loaded (same error as main predictor).
+# ---------------------------------------------------------------------------
+pharmacy_predictor = Predictor()
