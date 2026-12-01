@@ -121,11 +121,12 @@ export function ResultsPage({
   const isRound1 = lastQuery?.capRound === 'I' || colleges[0]?.capRound === 'I';
 
   const handleDownloadPDF = () => {
+    const portalLabel = isPharmacy ? 'MHT CET Pharmacy' : 'MHT CET Engineering';
     const printContent = `<!DOCTYPE html>
 <html>
 <head>
   <meta charset="UTF-8"/>
-  <title>College Predictions – Uniscout</title>
+  <title>${portalLabel} Predictions – Uniscout</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; padding: 32px; color: #111; font-size: 13px; }
@@ -146,7 +147,7 @@ export function ResultsPage({
   </style>
 </head>
 <body>
-  <h1>Uniscout — College Admission Predictions</h1>
+  <h1>Uniscout — ${portalLabel} Admission Predictions</h1>
   <p class="meta">
     Percentile: ${lastQuery?.percentile ?? '—'} &nbsp;|&nbsp;
     Category: ${lastQuery?.category ?? '—'} &nbsp;|&nbsp;
@@ -217,12 +218,16 @@ export function ResultsPage({
   const handleWhatsAppShare = () => {
     const count = processedColleges.length;
     const topSafe = processedColleges.find(c => getAdmissionBand(c) === 'Safe' || getAdmissionBand(c) === 'High');
+    const portalLabel = isPharmacy ? 'MHT CET Pharmacy' : 'MHT CET Engineering';
+    const portalUrl   = isPharmacy
+      ? 'https://www.uniscout.co.in/mht-cet/pharmacy'
+      : 'https://www.uniscout.co.in/mht-cet/engineering';
     const lines = [
-      `🎓 My MHT CET College Predictions (via Uniscout)`,
+      `🎓 My ${portalLabel} College Predictions (via Uniscout)`,
       `📊 Percentile: ${lastQuery?.percentile ?? '?'} | Category: ${lastQuery?.category ?? '?'}`,
       `🏫 ${count} colleges found — ${topSafe ? `Top pick: ${topSafe.name}` : 'check the list below'}`,
       ``,
-      `🔗 Find your colleges too: https://www.uniscout.co.in/mht-cet`,
+      `🔗 Find your colleges too: ${portalUrl}`,
     ];
     const text = encodeURIComponent(lines.join('\n'));
     window.open(`https://wa.me/?text=${text}`, '_blank', 'noopener,noreferrer');
@@ -332,7 +337,7 @@ export function ResultsPage({
 
         {/* Location fallback notice removed — no fallback behaviour */}
 
-        {isRound1 && lastQuery ? (
+        {isRound1 && lastQuery && !isPharmacy ? (
           <Tabs defaultValue="results" className="w-full">
             <div className="flex justify-center mb-8">
               <TabsList className="bg-card border border-white/[0.08] p-1 rounded-xl">

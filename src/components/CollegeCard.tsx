@@ -125,8 +125,14 @@ export function CollegeCard({
                 )}
               </div>
             </div>
-            <div className="shrink-0">
+            <div className="shrink-0 flex flex-col items-end gap-1.5">
               <AdmissionBadge category={band} />
+              {isMlAvailable && (
+                <span className="text-[10px] text-violet-400/70 font-medium flex items-center gap-1">
+                  <span className="size-1.5 rounded-full bg-violet-400/60 inline-block" />
+                  AI
+                </span>
+              )}
             </div>
           </div>
 
@@ -158,31 +164,35 @@ export function CollegeCard({
                 {college.cutoffPercentile?.toFixed(2)}%ile
               </div>
             </div>
+
+            {/* Fees — hidden for pharmacy (N/A); show Seats instead */}
             {college.fees && college.fees !== 'N/A' ? (
               <div>
                 <div className="text-[10px] text-muted-foreground mb-0.5 uppercase tracking-wider">Fees/yr</div>
                 <div className="text-sm font-semibold">{college.fees}</div>
               </div>
-            ) : college.seats ? (
-              <div>
-                <div className="text-[10px] text-muted-foreground mb-0.5 uppercase tracking-wider">Seats</div>
-                <div className="text-sm font-semibold">{college.seats}</div>
-              </div>
             ) : (
               <div>
-                <div className="text-[10px] text-muted-foreground mb-0.5 uppercase tracking-wider">Fees/yr</div>
-                <div className="text-sm font-semibold text-muted-foreground" title="Fee data not available from DTE Maharashtra">Not reported</div>
+                <div className="text-[10px] text-muted-foreground mb-0.5 uppercase tracking-wider">Seats</div>
+                <div className="text-sm font-semibold">{college.seats ?? '—'}</div>
               </div>
             )}
+
+            {/* Third slot: avg package > seats > nothing */}
             {college.avgPackage ? (
               <div>
                 <div className="text-[10px] text-muted-foreground mb-0.5 uppercase tracking-wider">Avg Pkg</div>
                 <div className="text-sm font-semibold text-emerald-400">{college.avgPackage} LPA</div>
               </div>
-            ) : (college.fees && college.fees !== 'N/A' && college.seats) ? (
+            ) : college.fees && college.fees !== 'N/A' && college.seats ? (
               <div>
                 <div className="text-[10px] text-muted-foreground mb-0.5 uppercase tracking-wider">Seats</div>
                 <div className="text-sm font-semibold">{college.seats}</div>
+              </div>
+            ) : isMlAvailable && college.p50 ? (
+              <div>
+                <div className="text-[10px] text-muted-foreground mb-0.5 uppercase tracking-wider">AI Predicted</div>
+                <div className="text-sm font-mono font-semibold text-violet-400">{college.p50.toFixed(1)}%ile</div>
               </div>
             ) : null}
           </div>
@@ -225,6 +235,21 @@ export function CollegeCard({
             className="overflow-hidden"
           >
             <div className="mt-4 pt-4 border-t border-white/[0.06] space-y-3 pl-8">
+              {isMlAvailable && college.p10 != null && college.p50 != null && college.p90 != null && (
+                <div>
+                  <div className="text-[10px] text-muted-foreground uppercase tracking-wider mb-2">AI Predicted Cutoff Range</div>
+                  <div className="flex items-center gap-2 text-xs font-mono">
+                    <span className="text-muted-foreground">P10</span>
+                    <span className="font-semibold text-emerald-400">{college.p10.toFixed(1)}</span>
+                    <span className="text-muted-foreground/40">–</span>
+                    <span className="text-muted-foreground">P50</span>
+                    <span className="font-semibold text-violet-400">{college.p50.toFixed(1)}</span>
+                    <span className="text-muted-foreground/40">–</span>
+                    <span className="text-muted-foreground">P90</span>
+                    <span className="font-semibold text-red-400">{college.p90.toFixed(1)}</span>
+                  </div>
+                </div>
+              )}
               {college.highestPackage && (
                 <div className="flex justify-between text-sm">
                   <span className="text-muted-foreground">Highest Package</span>
