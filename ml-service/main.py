@@ -24,16 +24,22 @@ from app.metrics import metrics_collector
 logging.basicConfig(level=os.getenv("ML_LOG_LEVEL", "INFO"))
 logger = logging.getLogger(__name__)
 
-ML_MODEL_DIR = os.getenv("ML_MODEL_DIR", "./models")
-TRAINING_ENABLED = os.getenv("TRAINING_ENABLED", "false").lower() == "true"
+ML_MODEL_DIR          = os.getenv("ML_MODEL_DIR",          "./models")
+PHARMACY_MODEL_DIR    = os.getenv("PHARMACY_MODEL_DIR",    "./models/pharmacy")
+TRAINING_ENABLED      = os.getenv("TRAINING_ENABLED", "false").lower() == "true"
 
 # Model state machine: "not_loaded" | "loading" | "ready"
 _model_state: str = "not_loaded"
 _model_metadata: dict = {}
 
+# Pharmacy model — loaded opportunistically; predictions fall back to
+# engineering predictor (rule-based band) when not available.
+_pharmacy_model_state: str = "not_loaded"
+_pharmacy_model_metadata: dict = {}
 
-def _load_metadata() -> dict:
-    path = Path(ML_MODEL_DIR) / "model_metadata.json"
+
+def _load_metadata(model_dir: str = ML_MODEL_DIR) -> dict:
+    path = Path(model_dir) / "model_metadata.json"
     if path.exists():
         with open(path) as f:
             return json.load(f)
@@ -43,20 +49,41 @@ def _load_metadata() -> dict:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _model_state, _model_metadata
-    # Attempt to load artifacts on startup
+    global _pharmacy_model_state, _pharmacy_model_metadata
+
+    # ── Engineering model ────────────────────────────────────────────
     try:
         from app.predictor import predictor
         predictor.load_artifacts(ML_MODEL_DIR)
-        _model_metadata = _load_metadata()
+        _model_metadata = _load_metadata(ML_MODEL_DIR)
         _model_state = "ready"
         version = _model_metadata.get("model_version", "unknown")
         metrics_collector.set_model_version(version)
-        logger.info(f"Model loaded on startup: version={version}")
+        logger.info(f"Engineering model loaded on startup: version={version}")
     except Exception as e:
-        logger.warning(f"Model artifacts not found at startup: {e}. "
-                       "Service will start in 'not_loaded' state. "
-                       "Trigger POST /api/train to train the model.")
+        logger.warning(
+            f"Engineering model artifacts not found at startup: {e}. "
+            "Service will start in 'not_loaded' state. "
+            "Trigger POST /api/train to train the model."
+        )
         _model_state = "not_loaded"
+
+    # ── Pharmacy model (optional — degrades gracefully if absent) ────
+    try:
+        from app.predictor import pharmacy_predictor
+        pharmacy_predictor.load_artifacts(PHARMACY_MODEL_DIR)
+        _pharmacy_model_metadata = _load_metadata(PHARMACY_MODEL_DIR)
+        _pharmacy_model_state = "ready"
+        pversion = _pharmacy_model_metadata.get("model_version", "unknown")
+        logger.info(f"Pharmacy model loaded on startup: version={pversion}")
+    except Exception as e:
+        logger.warning(
+            f"Pharmacy model artifacts not found at startup: {e}. "
+            "Pharmacy predictions will use rule-based fallback until "
+            "train_pharmacy.py is run."
+        )
+        _pharmacy_model_state = "not_loaded"
+
     yield
 
 
@@ -82,6 +109,8 @@ def health():
         training_date=_model_metadata.get("training_date"),
         validation_mae=_model_metadata.get("validation_mae"),
         ready_for_predictions=_model_state == "ready",
+        pharmacy_model_loaded=_pharmacy_model_state == "ready",
+        pharmacy_model_version=_pharmacy_model_metadata.get("model_version"),
     )
 
 
@@ -103,6 +132,17 @@ def predict(
     request: PredictionRequest,
     x_request_id: str | None = Header(default=None),
 ):
+    is_pharma = (request.exam_type or "").lower() in ("pharma", "pharmacy", "bpharma", "dpharma")
+
+    if is_pharma:
+        if _pharmacy_model_state != "ready":
+            raise HTTPException(
+                status_code=503,
+                detail="Pharmacy model not loaded. Run train_pharmacy.py first.",
+            )
+        from app.predictor import pharmacy_predictor
+        return pharmacy_predictor.predict(request, request_id=x_request_id)
+
     if _model_state != "ready":
         raise HTTPException(
             status_code=503,
@@ -123,15 +163,47 @@ def predict_batch(
     body: BatchPredictionRequest,
     x_request_id: str | None = Header(default=None),
 ):
-    if _model_state != "ready":
+    # Split by exam_type — route pharmacy items to pharmacy_predictor
+    # Engineering items (and any unrecognised type) go to the main predictor.
+    pharma_flags = [
+        (r.exam_type or "").lower() in ("pharma", "pharmacy", "bpharma", "dpharma")
+        for r in body.requests
+    ]
+    has_pharma = any(pharma_flags)
+    has_engg   = not all(pharma_flags)
+
+    if has_engg and _model_state != "ready":
         raise HTTPException(
             status_code=503,
             detail="Model is currently being retrained. Please retry shortly."
             if _model_state == "loading"
             else "Model artifacts not loaded. Trigger POST /api/train first.",
         )
-    from app.predictor import predictor
-    results = predictor.predict_batch(body.requests, request_id=x_request_id)
+    if has_pharma and _pharmacy_model_state != "ready":
+        raise HTTPException(
+            status_code=503,
+            detail="Pharmacy model not loaded. Run train_pharmacy.py first.",
+        )
+
+    from app.predictor import predictor, pharmacy_predictor
+
+    # Route each request to the correct predictor, preserve order
+    results = [None] * len(body.requests)
+    engg_indices   = [i for i, f in enumerate(pharma_flags) if not f]
+    pharma_indices = [i for i, f in enumerate(pharma_flags) if f]
+
+    if engg_indices:
+        engg_reqs = [body.requests[i] for i in engg_indices]
+        engg_results = predictor.predict_batch(engg_reqs, request_id=x_request_id)
+        for idx, res in zip(engg_indices, engg_results):
+            results[idx] = res
+
+    if pharma_indices:
+        pharma_reqs = [body.requests[i] for i in pharma_indices]
+        pharma_results = pharmacy_predictor.predict_batch(pharma_reqs, request_id=x_request_id)
+        for idx, res in zip(pharma_indices, pharma_results):
+            results[idx] = res
+
     return BatchPredictionResponse(results=results)
 
 
@@ -154,6 +226,21 @@ def train(background_tasks: BackgroundTasks):
     return {"job_id": job_id, "status": "accepted"}
 
 
+@app.post("/api/train-pharmacy", status_code=202)
+def train_pharmacy(background_tasks: BackgroundTasks):
+    global _pharmacy_model_state
+    if not TRAINING_ENABLED:
+        raise HTTPException(status_code=403, detail="Training is disabled in production. Run train_pharmacy.py locally.")
+    if _pharmacy_model_state == "loading":
+        raise HTTPException(status_code=409, detail="Pharmacy training job already in progress.")
+
+    import datetime
+    job_id = f"train_pharma_{datetime.datetime.utcnow().strftime('%Y%m%d_%H%M%S')}"
+    _pharmacy_model_state = "loading"
+    background_tasks.add_task(_run_pharmacy_training, job_id)
+    return {"job_id": job_id, "status": "accepted"}
+
+
 def _run_training(job_id: str) -> None:
     global _model_state, _model_metadata
     try:
@@ -171,7 +258,7 @@ def _run_training(job_id: str) -> None:
 
         from app.predictor import predictor
         predictor.load_artifacts(ML_MODEL_DIR)
-        _model_metadata = _load_metadata()
+        _model_metadata = _load_metadata(ML_MODEL_DIR)
         version = _model_metadata.get("model_version", "unknown")
         metrics_collector.set_model_version(version)
         _model_state = "ready"
@@ -179,6 +266,32 @@ def _run_training(job_id: str) -> None:
     except Exception as e:
         _model_state = "not_loaded"
         logger.error(f"Training failed: job_id={job_id}, error={e}", exc_info=True)
+
+
+def _run_pharmacy_training(job_id: str) -> None:
+    global _pharmacy_model_state, _pharmacy_model_metadata
+    try:
+        from app.pharmacy_data_loader import PharmacyDataLoader
+        from app.feature_engineer import FeatureEngineer
+        from app.trainer import Trainer
+
+        data_dir = os.getenv("PHARMACY_DATA_DIR", "../backend-mhtcet/data")
+        loader = PharmacyDataLoader()
+        df = loader.load(data_dir)
+        fe = FeatureEngineer()
+        df_feat = fe.fit_transform(df)
+        trainer = Trainer()
+        trainer.train(df_feat, PHARMACY_MODEL_DIR)
+
+        from app.predictor import pharmacy_predictor
+        pharmacy_predictor.load_artifacts(PHARMACY_MODEL_DIR)
+        _pharmacy_model_metadata = _load_metadata(PHARMACY_MODEL_DIR)
+        pversion = _pharmacy_model_metadata.get("model_version", "unknown")
+        _pharmacy_model_state = "ready"
+        logger.info(f"Pharmacy training complete: job_id={job_id}, version={pversion}")
+    except Exception as e:
+        _pharmacy_model_state = "not_loaded"
+        logger.error(f"Pharmacy training failed: job_id={job_id}, error={e}", exc_info=True)
 
 
 if __name__ == "__main__":

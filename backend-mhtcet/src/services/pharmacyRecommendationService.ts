@@ -3,17 +3,38 @@
  * Identical filtering logic to engineering RecommendationService but:
  *  - Uses pharmacyDataService (pharmacy-only CSV data)
  *  - Uses pharmacyCategoryMap (covers B/D Pharmacy category codes)
- *  - No ML enrichment (pharmacy model not trained yet)
- *  - No fees in output (seats only)
+ *  - ML enrichment using the pharmacy-specific model (exam_type: 'pharma')
+ *    with graceful fallback when the pharmacy model is not yet trained
  */
 import { randomUUID } from 'crypto';
 import { pharmacyDataService } from './pharmacyDataService.js';
 import { pharmacyCategoryMatches } from '../utils/pharmacyCategoryMap.js';
 import { cutoffTrendService } from './cutoffTrendService.js';
+import { mlServiceClient, type MLPredictionRequest } from './mlServiceClient.js';
+import { get as cacheGet, set as cacheSet } from './mlPredictionCache.js';
 import logger from '../utils/logger.js';
 import type { RecommendationRequest, CollegeRecommendation, CollegeData } from '../types/index.js';
 
+// Cached pharmacy model version — fetched at first successful ML call
+let _pharmacyModelVersion: string | null = null;
+let _pharmacyMLInitialised = false;
+
 class PharmacyRecommendationService {
+
+  /**
+   * Initialise: attempt to fetch pharmacy model version from ML service.
+   * Non-blocking — if pharmacy model isn't trained yet, ML enrichment is
+   * silently skipped and falls back to rule-based bands.
+   */
+  async init(): Promise<void> {
+    _pharmacyModelVersion = await mlServiceClient.getModelVersion();
+    _pharmacyMLInitialised = true;
+    if (_pharmacyModelVersion) {
+      logger.info(`PharmacyRecommendationService: pharmacy ML model version = ${_pharmacyModelVersion}`);
+    } else {
+      logger.warn('PharmacyRecommendationService: ML service unavailable at startup, pharmacy ML enrichment disabled');
+    }
+  }
 
   async getRecommendations(request: RecommendationRequest): Promise<{
     recommendations: CollegeRecommendation[];
@@ -31,8 +52,6 @@ class PharmacyRecommendationService {
       field.includes(' ' + term + ' ');
 
     // ── Rule-based filter ────────────────────────────────────────────────────
-    // Use allYearsData filtered to the exact requested year so the user-selected
-    // year is respected and data from other years never bleeds in.
     const sourceData = year
       ? pharmacyDataService.getAllYearsData().filter(c => c.year === year)
       : pharmacyDataService.getAllYearsData();
@@ -57,36 +76,17 @@ class PharmacyRecommendationService {
         return true;
       });
 
-    let filtered = applyFilters(true);
+    const filtered = applyFilters(true);
     const locationFallback = false;
-
-    // No location fallback — if no colleges found for the selected location,
-    // return empty results so the user sees a clear "no results" message.
 
     const locList = location
       ? location.split(',').map(l => l.trim().toLowerCase()).filter(Boolean)
       : [];
 
-    // ── Build + filter recommendations ───────────────────────────────────────
-    // NOTE: The category fallback (estimating reserved-category cutoffs from
-    // Open cutoffs with a discount) has been intentionally removed.
-    //
-    // Reason: colleges that only have GOPENS/LOPENS seats in the official PDF
-    // (e.g. Linguistic/Religious Minority colleges like Vile Parle 03228,
-    // Vivekanand 03237, Aldel 03240, RC Patel 05186, Anjuman 03439) genuinely
-    // do NOT offer GSC / GST / GNT / GOBC / GSEBC / GVJ / DEF* / PWD* / ORPHAN
-    // seats. Showing estimated cutoffs for those non-existent categories
-    // misleads students into believing they can secure admission under a
-    // reserved quota that was never allotted to that college.
-    //
-    // All real reserved-category data is now present in the CSV (sourced
-    // directly from the official government PDF), so no estimation is needed.
-    const allRecs = [...filtered]
-      .map(c => this.buildRecommendation(c, percentile));
+    // ── Build recommendations ─────────────────────────────────────────────────
+    const allRecs = [...filtered].map(c => this.buildRecommendation(c, percentile));
 
     // Dedup — keep lowest cutoff per college+branch+category
-    // Pharmacy categories are genuinely distinct (each is a different seat pool),
-    // so we keep them separate unlike engineering where H/O/S share the same seats.
     const best = new Map<string, CollegeRecommendation>();
     for (const rec of allRecs) {
       const key = `${rec.code}|${rec.branch}|${rec.category}`;
@@ -112,7 +112,10 @@ class PharmacyRecommendationService {
       })
       .slice(0, 50);
 
-    // ── Trend enrichment (no placement data for pharmacy) ────────────────────
+    // ── ML enrichment ────────────────────────────────────────────────────────
+    await this.enrichWithML(recommendations, percentile, capRound, requestId);
+
+    // ── Trend enrichment ─────────────────────────────────────────────────────
     for (const rec of recommendations) {
       const trend = cutoffTrendService.getTrend(rec.code, rec.branch, rec.category, rec.capRound);
       rec.cutoffTrend       = trend.cutoffTrend;
@@ -126,27 +129,112 @@ class PharmacyRecommendationService {
     return { recommendations, locationFallback };
   }
 
+  // ---------------------------------------------------------------------------
+  // ML enrichment — mirrors engineering RecommendationService.enrichWithML
+  // Uses exam_type: 'pharma' so the ML service routes to the pharmacy model.
+  // ---------------------------------------------------------------------------
+  private async enrichWithML(
+    recommendations: CollegeRecommendation[],
+    studentPercentile: number,
+    capRound: string,
+    requestId: string,
+  ): Promise<void> {
+    if (recommendations.length === 0) return;
+
+    // Lazily fetch pharmacy model version on first call
+    if (!_pharmacyMLInitialised) {
+      _pharmacyModelVersion = await mlServiceClient.getModelVersion();
+      _pharmacyMLInitialised = true;
+    }
+    if (!_pharmacyModelVersion) return; // ML service not available
+
+    const modelVersion = _pharmacyModelVersion;
+    const validCapRounds = new Set(['I', 'II', 'III']);
+    const normalizedCapRound = validCapRounds.has(capRound) ? (capRound as 'I' | 'II' | 'III') : 'I';
+
+    const mlRequests: MLPredictionRequest[] = recommendations.map(r => ({
+      college_code:      r.code,
+      branch_name:       r.branch,
+      category:          r.category,
+      cap_round:         normalizedCapRound,
+      student_percentile: studentPercentile,
+      exam_type:         'pharma',
+      district:          r.district,
+    }));
+
+    // Separate cache hits from misses
+    const cacheMissIndices: number[] = [];
+    const cacheMissRequests: MLPredictionRequest[] = [];
+
+    mlRequests.forEach((req, i) => {
+      const cached = cacheGet(req, modelVersion);
+      if (cached) {
+        this.applyMLResult(recommendations[i], cached);
+      } else {
+        cacheMissIndices.push(i);
+        cacheMissRequests.push(req);
+      }
+    });
+
+    if (cacheMissRequests.length === 0) return;
+
+    try {
+      const results = await mlServiceClient.predictBatch(cacheMissRequests, requestId);
+      results.forEach((result, j) => {
+        const i = cacheMissIndices[j];
+        this.applyMLResult(recommendations[i], result);
+        cacheSet(cacheMissRequests[j], modelVersion, result);
+      });
+    } catch (err: unknown) {
+      // Graceful fallback — rule-based bands already set in buildRecommendation
+      const code = (err && typeof err === 'object' && 'code' in err) ? (err as any).code : 'unknown';
+      logger.warn('Pharmacy ML enrichment fallback', { request_id: requestId, code });
+    }
+  }
+
+  private applyMLResult(rec: CollegeRecommendation, result: import('./mlServiceClient.js').MLPredictionResult): void {
+    rec.p10 = result.p10;
+    rec.p50 = result.p50;
+    rec.p90 = result.p90;
+    rec.admissionProbability     = result.admission_probability;
+    rec.admissionProbabilityP10  = result.p10 != null ? Math.round(result.p10) : undefined;
+    rec.admissionProbabilityP90  = result.p90 != null ? Math.round(result.p90) : undefined;
+    rec.confidenceLabel          = result.confidence_label;
+    rec.topFactors               = result.top_factors;
+
+    if (result.fallback_reason) {
+      const diff = rec.percentileDifference ?? 0;
+      rec.admissionBand = diff >= 10 ? 'Safe' : diff >= 5 ? 'Likely' : diff >= 0 ? 'Moderate' : 'Risky';
+    } else {
+      rec.admissionBand = result.admission_band as 'Safe' | 'Likely' | 'Moderate' | 'Risky';
+    }
+
+    if (rec.admissionBand === 'Safe' || rec.admissionBand === 'Likely') rec.admissionChance = 'High';
+    else if (rec.admissionBand === 'Moderate') rec.admissionChance = 'Medium';
+    else rec.admissionChance = 'Low';
+  }
+
   private buildRecommendation(college: CollegeData, percentile: number): CollegeRecommendation {
     const diff   = parseFloat((percentile - college.cutoffPercentile).toFixed(2));
     const chance: 'High' | 'Medium' | 'Low' = diff >= 10 ? 'High' : diff >= 0 ? 'Medium' : 'Low';
     return {
-      id:                  `${college.collegeCode}-${college.branchName}-${college.category}`,
-      name:                college.collegeName,
-      code:                college.collegeCode,
-      branch:              college.branchName,
-      branchCode:          '',
-      location:            college.location,
-      district:            college.district,
-      category:            college.category,
-      cutoffPercentile:    college.cutoffPercentile,
+      id:                   `${college.collegeCode}-${college.branchName}-${college.category}`,
+      name:                 college.collegeName,
+      code:                 college.collegeCode,
+      branch:               college.branchName,
+      branchCode:           '',
+      location:             college.location,
+      district:             college.district,
+      category:             college.category,
+      cutoffPercentile:     college.cutoffPercentile,
       percentileDifference: diff,
-      collegeType:         college.collegeType,
-      fees:                'N/A',          // no fees for pharmacy
-      seats:               college.intake ?? 0,
-      admissionChance:     chance,
-      capRound:            college.capRound,
-      year:                college.year,
-      estimatedCutoff:     (college as any).estimatedCutoff,
+      collegeType:          college.collegeType,
+      fees:                 'N/A',
+      seats:                college.intake ?? 0,
+      admissionChance:      chance,
+      capRound:             college.capRound,
+      year:                 college.year,
+      estimatedCutoff:      (college as any).estimatedCutoff,
     };
   }
 }
