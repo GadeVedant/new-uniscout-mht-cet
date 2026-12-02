@@ -116,11 +116,12 @@ class PharmacyDataService {
 
       for (let i = 1; i < lines.length; i++) {
         const vals   = this.parseCsvLine(lines[i]);
-        const code   = String(vals[codeIdx]   ?? '').replace(/^0+/, '').trim();
-        const branch = String(vals[branchIdx] ?? '').toLowerCase().trim();
+        const rawCode = String(vals[codeIdx] ?? '').trim().padStart(5, '0');
+        const branch  = String(vals[branchIdx] ?? '').toLowerCase().trim()
+          .replace(/^[bd]\s+/, '');   // "b pharmacy" → "pharmacy", "d pharmacy" → "pharmacy"
         const intake = parseInt(vals[intakeIdx] ?? '');
-        if (!code || !branch || isNaN(intake) || intake <= 0) continue;
-        const key = `${code}|${branch}`;
+        if (!rawCode || !branch || isNaN(intake) || intake <= 0) continue;
+        const key = `${rawCode}|${branch}`;
         // Keep max intake across all category rows
         if (intake > (map.get(key) ?? 0)) map.set(key, intake);
       }
@@ -161,14 +162,16 @@ class PharmacyDataService {
 
       const cutoffRaw = get(['Percentile', 'Cutoff', 'CutOff Percentile', 'Cutoff Percentile']);
       const rawCode   = get(['College_Code', 'College Code', 'Inst Code', 'Institute Code']);
-      const cleanCode = String(rawCode || `COL${offset + i}`).replace(/^0+/, '') || `COL${offset + i}`;
-      const branchLow = branchName.toLowerCase().trim();
+      // Normalise to 5-digit zero-padded string (matches seat matrix key)
+      const cleanCode = String(rawCode || `COL${offset + i}`).trim().padStart(5, '0');
+      // Normalise branch: strip leading "b " / "d " so "b pharmacy" → "pharmacy"
+      const branchLow = branchName.toLowerCase().trim().replace(/^[bd]\s+/, '');
 
       result.push({
         collegeCode:      cleanCode,
         collegeName:      collegeName.replace(/\s+/g, ' '),
-        branchCode:       '',             // pharmacy CSVs have no branch code
-        branchName:       branchLow,
+        branchCode:       '',
+        branchName:       branchName.toLowerCase().trim(), // keep original "b pharmacy"/"d pharmacy" for display
         category:         get(['Category', 'Seat_Type', 'Seat Type', 'SeatType', 'Caste']),
         cutoffPercentile: parseFloat(cutoffRaw) || 0,
         year:             get(['Year', 'Academic Year', 'Admission Year']),
@@ -177,7 +180,7 @@ class PharmacyDataService {
         district:         get(['District', 'Dist']),
         collegeType:      get(['College_Type', 'Type', 'College Type', 'Institute Type']),
         status:           '',
-        fees:             undefined,      // no fees for pharmacy portal
+        fees:             undefined,
         intake:           seatMap.get(`${cleanCode}|${branchLow}`) ?? undefined,
       });
     }
