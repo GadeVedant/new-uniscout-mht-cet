@@ -60,7 +60,7 @@ def main() -> None:
     logger.info("Loaded %d rows", len(df))
 
     logger.info("Engineering features...")
-    fe = FeatureEngineer()
+    fe = FeatureEngineer(scaler_path=f"{args.model_dir}/feature_scaler.pkl")
     df_feat = fe.fit_transform(df)
     logger.info("Feature matrix shape: %s", df_feat.shape)
 
