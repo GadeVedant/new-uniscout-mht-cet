@@ -278,7 +278,7 @@ def _run_pharmacy_training(job_id: str) -> None:
         data_dir = os.getenv("PHARMACY_DATA_DIR", "../backend-mhtcet/data")
         loader = PharmacyDataLoader()
         df = loader.load(data_dir)
-        fe = FeatureEngineer()
+        fe = FeatureEngineer(scaler_path=f"{PHARMACY_MODEL_DIR}/feature_scaler.pkl")
         df_feat = fe.fit_transform(df)
         trainer = Trainer()
         trainer.train(df_feat, PHARMACY_MODEL_DIR)
