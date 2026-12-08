@@ -381,10 +381,11 @@ class Trainer:
         # Write to temp dir first, then rename atomically
         tmp_dir = Path(tempfile.mkdtemp(prefix="trainer_tmp_"))
         try:
-            # LightGBM models
-            lgbm_p10.booster_.save_model(str(tmp_dir / "lgbm_p10.txt"))
-            lgbm_p50.booster_.save_model(str(tmp_dir / "lgbm_p50.txt"))
-            lgbm_p90.booster_.save_model(str(tmp_dir / "lgbm_p90.txt"))
+            # LightGBM models — save as binary (.bin) for fast loading.
+            # Binary format avoids the verbose text-parsing overhead in LightGBM 4.x.
+            lgbm_p10.booster_.save_model(str(tmp_dir / "lgbm_p10.bin"), num_iteration=-1)
+            lgbm_p50.booster_.save_model(str(tmp_dir / "lgbm_p50.bin"), num_iteration=-1)
+            lgbm_p90.booster_.save_model(str(tmp_dir / "lgbm_p90.bin"), num_iteration=-1)
 
             # Ridge model
             with open(tmp_dir / "ridge_p50.pkl", "wb") as f:

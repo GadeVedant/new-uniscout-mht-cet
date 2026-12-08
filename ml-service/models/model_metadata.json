@@ -1,6 +1,6 @@
 {
-  "model_version": "20260408_224832",
-  "training_date": "2026-04-08T22:48:32.618453+00:00",
+  "model_version": "20261208_075930",
+  "training_date": "2026-12-08T07:59:30.874310+00:00",
   "data_row_count": 257629,
   "validation_year": 2025,
   "validation_mae": 4.2935062877445525,

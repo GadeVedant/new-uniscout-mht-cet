@@ -11,6 +11,9 @@ from fastapi.responses import JSONResponse
 
 load_dotenv()
 
+# Suppress LightGBM verbose stderr during model loading
+os.environ.setdefault("LIGHTGBM_VERBOSITY", "-1")
+
 from app.schemas import (
     BatchPredictionRequest,
     BatchPredictionResponse,
@@ -51,40 +54,52 @@ async def lifespan(app: FastAPI):
     global _model_state, _model_metadata
     global _pharmacy_model_state, _pharmacy_model_metadata
 
-    # ── Engineering model ────────────────────────────────────────────
-    try:
-        from app.predictor import predictor
-        predictor.load_artifacts(ML_MODEL_DIR)
-        _model_metadata = _load_metadata(ML_MODEL_DIR)
-        _model_state = "ready"
-        version = _model_metadata.get("model_version", "unknown")
-        metrics_collector.set_model_version(version)
-        logger.info(f"Engineering model loaded on startup: version={version}")
-    except Exception as e:
-        logger.warning(
-            f"Engineering model artifacts not found at startup: {e}. "
-            "Service will start in 'not_loaded' state. "
-            "Trigger POST /api/train to train the model."
-        )
-        _model_state = "not_loaded"
+    import asyncio
+    import threading
 
-    # ── Pharmacy model (optional — degrades gracefully if absent) ────
-    try:
-        from app.predictor import pharmacy_predictor
-        pharmacy_predictor.load_artifacts(PHARMACY_MODEL_DIR)
-        _pharmacy_model_metadata = _load_metadata(PHARMACY_MODEL_DIR)
-        _pharmacy_model_state = "ready"
-        pversion = _pharmacy_model_metadata.get("model_version", "unknown")
-        logger.info(f"Pharmacy model loaded on startup: version={pversion}")
-    except Exception as e:
-        logger.warning(
-            f"Pharmacy model artifacts not found at startup: {e}. "
-            "Pharmacy predictions will use rule-based fallback until "
-            "train_pharmacy.py is run."
-        )
-        _pharmacy_model_state = "not_loaded"
+    def _load_engineering_model():
+        global _model_state, _model_metadata
+        try:
+            logger.info("Background: loading engineering model from %s ...", ML_MODEL_DIR)
+            from app.predictor import predictor
+            predictor.load_artifacts(ML_MODEL_DIR)
+            _model_metadata = _load_metadata(ML_MODEL_DIR)
+            _model_state = "ready"
+            version = _model_metadata.get("model_version", "unknown")
+            metrics_collector.set_model_version(version)
+            logger.info("Background: engineering model ready (version=%s)", version)
+        except Exception as e:
+            logger.warning("Background: engineering model load failed: %s", e)
+            _model_state = "not_loaded"
+
+    def _load_pharmacy_model():
+        global _pharmacy_model_state, _pharmacy_model_metadata
+        try:
+            logger.info("Background: loading pharmacy model from %s ...", PHARMACY_MODEL_DIR)
+            from app.predictor import pharmacy_predictor
+            pharmacy_predictor.load_artifacts(PHARMACY_MODEL_DIR)
+            _pharmacy_model_metadata = _load_metadata(PHARMACY_MODEL_DIR)
+            _pharmacy_model_state = "ready"
+            pversion = _pharmacy_model_metadata.get("model_version", "unknown")
+            logger.info("Background: pharmacy model ready (version=%s)", pversion)
+        except Exception as e:
+            logger.warning("Background: pharmacy model load failed: %s", e)
+            _pharmacy_model_state = "not_loaded"
+
+    # Start model loading in background threads — service responds to health
+    # checks immediately while models load.  LightGBM text-format models on
+    # 4.x are very slow; binary models load in <1s.
+    t_eng    = threading.Thread(target=_load_engineering_model, daemon=True, name="eng-model-loader")
+    t_pharma = threading.Thread(target=_load_pharmacy_model,    daemon=True, name="pharma-model-loader")
+    t_eng.start()
+    t_pharma.start()
+    logger.info("Service started — models loading in background threads")
 
     yield
+
+    # On shutdown, wait up to 5 s for loaders to finish cleanly
+    t_eng.join(timeout=5)
+    t_pharma.join(timeout=5)
 
 
 app = FastAPI(title="UniScout ML Service", version="1.0.0", lifespan=lifespan)

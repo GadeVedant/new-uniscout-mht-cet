@@ -153,13 +153,17 @@ class PharmacyRecommendationService {
     const normalizedCapRound = validCapRounds.has(capRound) ? (capRound as 'I' | 'II' | 'III') : 'I';
 
     const mlRequests: MLPredictionRequest[] = recommendations.map(r => ({
-      college_code:      r.code,
-      branch_name:       r.branch,
-      category:          r.category,
-      cap_round:         normalizedCapRound,
+      college_code:       r.code,
+      branch_name:        r.branch,
+      category:           r.category,
+      cap_round:          normalizedCapRound,
       student_percentile: studentPercentile,
-      exam_type:         'pharma',
-      district:          r.district,
+      exam_type:          'pharma',
+      district:           r.district,
+      // Supply the actual last-known cutoff so the ML model uses real
+      // history (cutoff_t1) instead of the imputed group mean.
+      // This is critical for GSCH/GOBCH categories that have sparse data.
+      prior_cutoff:       r.cutoffPercentile > 0 ? r.cutoffPercentile : undefined,
     }));
 
     // Separate cache hits from misses
@@ -202,9 +206,21 @@ class PharmacyRecommendationService {
     rec.confidenceLabel          = result.confidence_label;
     rec.topFactors               = result.top_factors;
 
-    if (result.fallback_reason) {
-      const diff = rec.percentileDifference ?? 0;
+    // If the ML predicted cutoff (p50) diverges from the actual historical
+    // cutoff by more than 5%ile, the ML model is working from bad features
+    // (e.g. GSCH sparse data, cold-start imputation). In that case, use the
+    // actual cutoff to compute admission band so we don't mislead the student.
+    const actualCutoff = rec.cutoffPercentile ?? 0;
+    const mlP50        = result.p50 ?? actualCutoff;
+    const mlDiverged   = Math.abs(mlP50 - actualCutoff) > 5;
+
+    if (result.fallback_reason || mlDiverged) {
+      const diff = rec.percentileDifference ?? 0; // percentileDifference = student - actual cutoff
       rec.admissionBand = diff >= 10 ? 'Safe' : diff >= 5 ? 'Likely' : diff >= 0 ? 'Moderate' : 'Risky';
+      if (mlDiverged && !result.fallback_reason) {
+        // Keep ML p50 visible in the UI but flag that band is from actual data
+        rec.confidenceLabel = 'Low confidence (estimated)';
+      }
     } else {
       rec.admissionBand = result.admission_band as 'Safe' | 'Likely' | 'Moderate' | 'Risky';
     }

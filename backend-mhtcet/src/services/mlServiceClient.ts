@@ -18,6 +18,7 @@ export interface MLPredictionRequest {
   student_percentile: number;
   exam_type?: string;
   district?: string;
+  prior_cutoff?: number;   // last known cutoff for this college/branch/category
 }
 
 export interface MLPredictionResult {

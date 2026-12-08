@@ -1,0 +1,7 @@
+# Treat LightGBM binary model files as binary — prevent CRLF conversion
+ml-service/models/*.bin binary
+ml-service/models/**/*.bin binary
+
+# Treat pickle files as binary
+ml-service/models/*.pkl binary
+ml-service/models/**/*.pkl binary
