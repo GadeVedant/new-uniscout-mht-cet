@@ -170,9 +170,6 @@ class Predictor:
         model_path = Path(model_dir)
 
         required = [
-            "lgbm_p10.txt",
-            "lgbm_p50.txt",
-            "lgbm_p90.txt",
             "ridge_p50.pkl",
             "feature_scaler.pkl",
             "feature_columns.json",
@@ -185,11 +182,33 @@ class Predictor:
                     "Run training first (python train.py)."
                 )
 
-        # Load LightGBM boosters
+        # Require at least one format of LightGBM models
+        for stem in ["lgbm_p10", "lgbm_p50", "lgbm_p90"]:
+            if not (model_path / f"{stem}.bin").exists() and not (model_path / f"{stem}.txt").exists():
+                raise FileNotFoundError(
+                    f"Required model artifact not found: {stem}.bin (or .txt). "
+                    "Run training first (python train.py)."
+                )
+
+        # Load LightGBM boosters — prefer binary (.bin) for fast startup,
+        # fall back to text (.txt) for backward compatibility with old artifacts.
         import lightgbm as lgb
-        self._lgbm_p10 = lgb.Booster(model_file=str(model_path / "lgbm_p10.txt"))
-        self._lgbm_p50 = lgb.Booster(model_file=str(model_path / "lgbm_p50.txt"))
-        self._lgbm_p90 = lgb.Booster(model_file=str(model_path / "lgbm_p90.txt"))
+
+        def _load_booster(stem: str):
+            bin_path = model_path / f"{stem}.bin"
+            txt_path = model_path / f"{stem}.txt"
+            if bin_path.exists():
+                logger.info("Loading %s (binary format)", bin_path.name)
+                return lgb.Booster(model_file=str(bin_path))
+            logger.warning(
+                "Binary model %s not found, loading %s (text format — slow on LightGBM 4.x)",
+                bin_path.name, txt_path.name,
+            )
+            return lgb.Booster(model_file=str(txt_path))
+
+        self._lgbm_p10 = _load_booster("lgbm_p10")
+        self._lgbm_p50 = _load_booster("lgbm_p50")
+        self._lgbm_p90 = _load_booster("lgbm_p90")
 
         # Load Ridge model + scaler
         with open(model_path / "ridge_p50.pkl", "rb") as f:
@@ -340,6 +359,20 @@ class Predictor:
         df = self._build_input_df(request)
         df_feat = self._feature_engineer.transform(df)
 
+        # If the caller supplied a known prior cutoff, inject it directly into
+        # cutoff_t1 (most recent lag) so the model uses real history instead of
+        # the imputed group mean. This is the single biggest accuracy lever for
+        # categories/colleges with sparse training data (e.g. GSCH pharmacy).
+        if getattr(request, "prior_cutoff", None) is not None:
+            prior = float(request.prior_cutoff)
+            if "cutoff_t1" in df_feat.columns:
+                df_feat["cutoff_t1"] = prior
+            # Mark as not cold-start since we now have history
+            if "is_cold_start" in df_feat.columns:
+                df_feat["is_cold_start"] = False
+            if "branch_new" in df_feat.columns:
+                df_feat["branch_new"] = 0
+
         # Determine if cold start
         is_cold_start = bool(df_feat["is_cold_start"].iloc[0])
 
@@ -405,6 +438,33 @@ class Predictor:
             confidence_score = compute_confidence_score(
                 interval_width, sample_size, raw_min, raw_max
             )
+
+        # ------------------------------------------------------------------
+        # Category bias correction
+        # Subtract the per-category bias recorded at training time so that
+        # predicted cutoffs are centred on the actual historical values.
+        # Positive bias means the model overpredicts (too low cutoff) for
+        # that category — subtracting it raises p50/p10/p90 toward reality.
+        # Applied after epsilon-fix so the ordering p10 <= p50 <= p90 is
+        # re-enforced afterwards.
+        # ------------------------------------------------------------------
+        category_bias: dict = self._model_metadata.get("category_bias", {})
+        bias = category_bias.get(request.category, 0.0)
+        if bias != 0.0:
+            p10 = p10 - bias
+            p50 = p50 - bias
+            p90 = p90 - bias
+            # Re-enforce ordering after bias shift
+            p10, p50, p90 = apply_epsilon_fix(p10, p50, p90)
+            logger.debug(
+                "Bias correction: category=%s bias=%.4f → p50 adjusted to %.4f",
+                request.category, bias, p50,
+            )
+
+        # Clip to valid percentile range [0, 100]
+        p10 = float(max(0.0, min(100.0, p10)))
+        p50 = float(max(0.0, min(100.0, p50)))
+        p90 = float(max(0.0, min(100.0, p90)))
 
         # Admission probability
         admission_probability = compute_admission_probability(

@@ -12,6 +12,10 @@ class PredictionRequest(BaseModel):
     exam_type: str = "mhtcet"
     district: str = ""
     explain: bool = False
+    # Optional: last known cutoff percentile for this college/branch/category.
+    # When supplied, it is used as cutoff_t1 instead of the imputed group mean,
+    # giving the model a much more accurate starting point.
+    prior_cutoff: Optional[float] = Field(None, ge=0, le=100)
 
 
 class PredictionResult(BaseModel):
